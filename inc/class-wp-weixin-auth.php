@@ -5,6 +5,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 class WP_Weixin_Auth {
+	const OAUTH_ATTEMPT_LIFETIME = 300;
 
 	public $prevent_force_follow = false;
 
@@ -17,6 +18,7 @@ class WP_Weixin_Auth {
 	protected $auth_qr_data;
 	protected $target_url;
 	protected $target_blog_id;
+	protected $oauth_return_verified = false;
 
 	public function __construct( $wechat, $init_hooks = false ) {
 		$this->wechat = $wechat;
@@ -165,7 +167,7 @@ class WP_Weixin_Auth {
 			}
 
 			if ( 'ms-set-target' === $action && WP_Weixin::is_wechat_mobile() ) {
-				$hash          = $wp->query_vars['hash'];
+				$hash          = $this->get_oauth_return_destination( $wp->query_vars['hash'], $action );
 				$payload       = WP_Weixin_Settings::decode_url( $hash );
 				$payload_parts = explode( '|', $payload );
 
@@ -179,14 +181,12 @@ class WP_Weixin_Auth {
 				$auth_blog_id = apply_filters( 'wp_weixin_ms_auth_blog_id', 1 );
 
 				if ( ! $auth_blog_id ) {
-					$callback = network_home_url( 'wp-weixin/ms-set-target/hash/' . $hash );
+					$callback = network_home_url( 'wp-weixin/ms-set-target/hash/' );
 				} else {
-					$callback = get_home_url( $auth_blog_id, 'wp-weixin/ms-set-target/hash/' . $hash );
+					$callback = get_home_url( $auth_blog_id, 'wp-weixin/ms-set-target/hash/' );
 				}
 
-				$scope = 'snsapi_userinfo';
-				$state = wp_create_nonce( 'wp_weixin_auth_state' );
-				$url   = $this->wechat->getOAuthRedirect( $callback, $state, $scope );
+				$url = $this->get_wechat_authorization_url( $callback, $hash, 'ms-set-target' );
 
 				header( 'Cache-Control: no-cache, no-store, must-revalidate' );
 				header( 'Pragma: no-cache' );
@@ -197,8 +197,9 @@ class WP_Weixin_Auth {
 			}
 
 			if ( 'auth-redirect' === $action && WP_Weixin::is_wechat_mobile() ) {
-				$hash = $wp->query_vars['hash'];
+				$hash = $this->get_oauth_return_destination( $wp->query_vars['hash'], $action );
 				$url  = WP_Weixin_Settings::decode_url( $hash );
+				$url  = wp_validate_redirect( $url, home_url( '/' ) );
 
 				$this->oauth();
 
@@ -253,16 +254,14 @@ class WP_Weixin_Auth {
 			if ( false !== $oauth_access_token_info ) {
 				$state = filter_input( INPUT_GET, 'state', FILTER_UNSAFE_RAW );
 
-				if ( wp_verify_nonce( $state, 'wp_weixin_auth_state' ) ) {
+				if ( $this->oauth_return_verified || wp_verify_nonce( $state, 'wp_weixin_auth_state' ) ) {
 					$this->login( $oauth_access_token_info );
 					$this->maybe_force_follow( WP_Weixin_Settings::get_option( 'force_follower' ) );
 				} else {
-					$title    = '<h2>' . __( 'System error.', 'wp-weixin' ) . '</h2>';
-					$message  = '<p>' . __( 'Invalid CSRF token. Please refresh the page. ', 'wp-weixin' );
-					$message .= __( 'If the problem persists, please contact an administrator.', 'wp-weixin' ) . '</p>';
-
-					wp_die( wp_kses_post( $title . $message ) );
+					$this->reject_oauth_return();
 				}
+			} elseif ( $this->oauth_return_verified ) {
+				$this->reject_oauth_return();
 			} else {
 				$this->pre_oauth();
 			}
@@ -562,7 +561,6 @@ class WP_Weixin_Auth {
 			'/',
 			COOKIE_DOMAIN
 		);
-
 		unset( $_COOKIE[ 'wx_openId-' . $auth_blog_id ] );
 	}
 
@@ -580,8 +578,6 @@ class WP_Weixin_Auth {
 	 *******************************************************************/
 
 	protected function pre_oauth() {
-		$scope = 'snsapi_userinfo';
-		$state = wp_create_nonce( 'wp_weixin_auth_state' );
 
 		if ( is_multisite() ) {
 			$auth_blog_id   = apply_filters( 'wp_weixin_ms_auth_blog_id', 1 );
@@ -599,8 +595,8 @@ class WP_Weixin_Auth {
 			$protocol    = ( isset( $_SERVER['HTTPS'] ) ? 'https' : 'http' ) . '://';
 			$destination = $protocol . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
 			$destination = WP_Weixin_Settings::encode_url( $destination );
-			$callback    = home_url( 'wp-weixin/auth-redirect/hash/' . $destination );
-			$url         = $this->wechat->getOAuthRedirect( $callback, $state, $scope );
+			$callback    = home_url( 'wp-weixin/auth-redirect/hash/' );
+			$url         = $this->get_wechat_authorization_url( $callback, $destination, 'auth-redirect' );
 		}
 
 		header( 'Cache-Control: no-cache, no-store, must-revalidate' );
@@ -609,6 +605,81 @@ class WP_Weixin_Auth {
 		header( 'Location: ' . $url );
 
 		exit();
+	}
+
+	protected function get_wechat_authorization_url( $callback, $destination, $action ) {
+
+		if ( 'https' !== wp_parse_url( $callback, PHP_URL_SCHEME ) ) {
+			return $this->wechat->getOAuthRedirect( $callback . $destination, wp_create_nonce( 'wp_weixin_auth_state' ), 'snsapi_userinfo' );
+		}
+
+		// The callback path identifies the attempt. Only the phone has the separate cookie secret.
+		$attempt_id  = bin2hex( random_bytes( 16 ) );
+		$state       = bin2hex( random_bytes( 16 ) );
+		$secret      = bin2hex( random_bytes( 32 ) );
+		$callback   .= 'attempt.' . $attempt_id;
+		$key         = 'wp_weixin_oauth_' . $attempt_id;
+		$cookie_name = '__Host-' . $key;
+		$attempt     = array(
+			'action'      => $action,
+			'destination' => $destination,
+			'secret_hash' => hash( 'sha256', $secret ),
+			'state'       => $state,
+		);
+
+		if ( ! set_transient( $key, $attempt, self::OAUTH_ATTEMPT_LIFETIME ) ) {
+			$this->reject_oauth_return();
+		}
+
+		if ( ! setcookie( $cookie_name, $secret, time() + self::OAUTH_ATTEMPT_LIFETIME, '/', '', true, true ) ) {
+			delete_transient( $key );
+			$this->reject_oauth_return();
+		}
+
+		return $this->wechat->getOAuthRedirect( $callback, $state, 'snsapi_userinfo' );
+	}
+
+	protected function get_oauth_return_destination( $hash, $action ) {
+
+		if ( ! is_string( $hash ) || 0 !== strpos( $hash, 'attempt.' ) ) {
+			return $hash;
+		}
+
+		$attempt_id = substr( $hash, strlen( 'attempt.' ) );
+
+		if ( ! preg_match( '/\A[a-f0-9]{32}\z/', $attempt_id ) ) {
+			$this->reject_oauth_return();
+		}
+
+		$key         = 'wp_weixin_oauth_' . $attempt_id;
+		$cookie_name = '__Host-' . $key;
+		$attempt     = get_transient( $key );
+		$secret      = filter_input( INPUT_COOKIE, $cookie_name, FILTER_UNSAFE_RAW );
+		$state       = filter_input( INPUT_GET, 'state', FILTER_UNSAFE_RAW );
+		$code        = filter_input( INPUT_GET, 'code', FILTER_UNSAFE_RAW );
+
+		if (
+			! is_array( $attempt ) || $action !== $attempt['action'] ||
+			! is_string( $code ) || '' === $code ||
+			! is_string( $secret ) || ! hash_equals( $attempt['secret_hash'], hash( 'sha256', $secret ) ) ||
+			( null !== $state && '' !== $state && ( ! is_string( $state ) || ! hash_equals( $attempt['state'], $state ) ) ) ||
+			! delete_transient( $key )
+		) {
+			$this->reject_oauth_return();
+		}
+
+		setcookie( $cookie_name, '', time() - 3600, '/', '', true, true );
+		$this->oauth_return_verified = true;
+
+		return $attempt['destination'];
+	}
+
+	protected function reject_oauth_return() {
+		$title    = '<h2>' . __( 'System error.', 'wp-weixin' ) . '</h2>';
+		$message  = '<p>' . __( 'Invalid CSRF token. Please refresh the page. ', 'wp-weixin' );
+		$message .= __( 'If the problem persists, please contact an administrator.', 'wp-weixin' ) . '</p>';
+
+		wp_die( wp_kses_post( $title . $message ) );
 	}
 
 	protected function login( $oauth_access_token_info ) {
@@ -744,7 +815,10 @@ class WP_Weixin_Auth {
 			}
 
 			update_user_meta( $user_id, 'wx_openid-' . $auth_blog_id, $user_info['openid'] );
-			update_user_meta( $user_id, 'wx_unionid', $user_info['unionid'] );
+
+			if ( isset( $user_info['unionid'] ) ) {
+				update_user_meta( $user_id, 'wx_unionid', $user_info['unionid'] );
+			}
 
 			if ( is_multisite() ) {
 				$user_info['openid'] = array( $auth_blog_id => $user_info['openid'] );
@@ -818,7 +892,11 @@ class WP_Weixin_Auth {
 		$auth_blog_id = apply_filters( 'wp_weixin_ms_auth_blog_id', 1 );
 
 		update_user_meta( $user_id, 'wx_openid-' . $auth_blog_id, $user_info['openid'] );
-		update_user_meta( $user_id, 'wx_unionid', $user_info['unionid'] );
+
+		if ( isset( $user_info['unionid'] ) ) {
+			update_user_meta( $user_id, 'wx_unionid', $user_info['unionid'] );
+		}
+
 		unset( $user_info['openid'] );
 		update_user_meta( $user_id, 'wp_weixin_rawdata', wp_json_encode( $user_info ) );
 
@@ -913,7 +991,7 @@ class WP_Weixin_Auth {
 	}
 
 	protected function check_wechat_qr_auth( $qr_id ) {
-		$recorded_qr_value = get_transient( 'wp_weixin_qr_' . $qr_id, false );
+		$recorded_qr_value = get_transient( 'wp_weixin_qr_' . $qr_id );
 		$error             = false;
 		$user_id           = 0;
 		$redirect          = false;
@@ -975,7 +1053,7 @@ class WP_Weixin_Auth {
 	}
 
 	protected function do_wechat_qr_auth( $qr_id ) {
-		$recorded_qr_value = get_transient( 'wp_weixin_qr_' . $qr_id, false );
+		$recorded_qr_value = get_transient( 'wp_weixin_qr_' . $qr_id );
 		$return            = array(
 			'auth'     => false,
 			'error'    => array( __( 'Unknown Error', 'wp-weixin' ) ),
