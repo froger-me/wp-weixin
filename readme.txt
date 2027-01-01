@@ -2,7 +2,7 @@
 Contributors: frogerme
 Tags: wechat, wechat share, 微信, 微信分享, 微信公众号
 Requires at least: 4.9.5
-Tested up to: 6.7
+Tested up to: 7.2
 Stable tag: 1.3.20
 Requires PHP: 7.0
 License: GPLv3
